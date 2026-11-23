@@ -42,6 +42,7 @@ static class RecordingFinisher
     private const string CompressedAudioExtension = ".m4a";
     private const string SoundTempSuffix = ".sound.tmp";
     private const string CompositeTempSuffix = ".composite.tmp";
+    private const string EchoFreeTempSuffix = ".echo-free.tmp";
     // The lowest bitrates the Windows AAC encoder offers; transparent for meeting audio.
     private const int StereoAacBitrate = 128_000;
     private const int MonoAacBitrate = 96_000;
@@ -126,6 +127,7 @@ static class RecordingFinisher
         // Left by a finisher that was killed: a half-written sound track or compressed file.
         foreach (string stale in Directory.EnumerateFiles(folder, "*" + SoundTempSuffix)
                      .Concat(Directory.EnumerateFiles(folder, "*" + CompositeTempSuffix))
+                     .Concat(Directory.EnumerateFiles(folder, "*" + EchoFreeTempSuffix))
                      .Concat(Directory.EnumerateFiles(folder, RecordingSession.TempFileName("*" + CompressedAudioExtension))))
             TryDelete(stale);
         // Left by a recording stopped before its first frame, whose recorder still held the file.
@@ -218,11 +220,32 @@ static class RecordingFinisher
             if (auto && silence.Warn)
                 report("warning", $"{Path.GetFileName(folder)}: {silence.Note}");
         }
+        EchoReport? echo = null;
+        string? echoFree = null;
+        if (system != null && microphone != null && videos.Count > 0)
+        {
+            echoFree = Path.Combine(folder, microphone.File + EchoFreeTempSuffix);
+            try
+            {
+                echo = EchoRemover.Write(Path.Combine(folder, system.File), Path.Combine(folder, microphone.File), echoFree);
+            }
+            catch (Exception ex)
+            {
+                report("log", $"{Path.GetFileName(folder)}: could not take the speakers' sound out of the microphone for the videos: {ex.Message}");
+            }
+            if (echo != null)
+                notes.Add($"The microphone picked up the speakers: the other participants are on it too, about {echo.DelayMs} ms after "
+                    + $"the system audio has them ({echo.MinDelayMs}-{echo.MaxDelayMs} ms; found in {Duration(TimeSpan.FromSeconds(echo.Seconds))} "
+                    + "of the recording). Mixed as recorded, everything they said would play twice, as an echo, so the videos' sound "
+                    + "has their voices taken out of the microphone. The microphone file keeps them, as recorded.");
+        }
         if (system != null || microphone != null)
         {
             foreach (var video in videos)
-                AddSound(folder, video, system, microphone, report);
+                AddSound(folder, video, system, microphone, echo != null ? echoFree : null, report);
         }
+        if (echoFree != null)
+            TryDelete(echoFree);
 
         if (settings.CompressAudio)
         {
@@ -239,8 +262,8 @@ static class RecordingFinisher
         {
             try
             {
-                File.WriteAllText(Path.Combine(folder, ReadmeFileName), Readme(folder, recording, videos, tracks, entries, notes, dropped, settings));
-                File.WriteAllText(Path.Combine(folder, ManifestFileName), Manifest(recording, videos, tracks, entries, notes));
+                File.WriteAllText(Path.Combine(folder, ReadmeFileName), Readme(folder, recording, videos, tracks, entries, notes, dropped, settings, echo));
+                File.WriteAllText(Path.Combine(folder, ManifestFileName), Manifest(recording, videos, tracks, entries, notes, echo));
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
@@ -469,8 +492,12 @@ static class RecordingFinisher
         return lines.Count > 0 ? lines : null;
     }
 
-    /// <summary>Mixes the system audio and microphone of the video's time span into it. A video that can't get its sound keeps none.</summary>
-    private static void AddSound(string folder, Video video, Track? system, Track? microphone, Action<string, string> report)
+    /// <summary>
+    /// Mixes the system audio and microphone of the video's time span into it, the microphone from
+    /// <paramref name="echoFreeMicrophone"/> when given (<see cref="EchoRemover"/>). A video that can't get its sound keeps none.
+    /// </summary>
+    private static void AddSound(string folder, Video video, Track? system, Track? microphone, string? echoFreeMicrophone,
+        Action<string, string> report)
     {
         string path = Path.Combine(folder, video.File);
         string temp = path + SoundTempSuffix;
@@ -478,9 +505,10 @@ static class RecordingFinisher
         {
             long audioStart = (system ?? microphone)!.Start;
             WaveStream? Open(Track? track) => track == null ? null : new WaveFileReader(Path.Combine(folder, track.File));
+            WaveStream? mic = echoFreeMicrophone != null ? new WaveFileReader(echoFreeMicrophone) : Open(microphone);
             // Both files start together (one recorder opens them), so one offset fits both.
             long startFrame = (video.Start - audioStart) * AudioTrack.SampleRate / TimeSpan.TicksPerSecond;
-            using (var mix = new SoundMix(Open(system), Open(microphone), startFrame))
+            using (var mix = new SoundMix(Open(system), mic, startFrame))
                 VideoSoundMuxer.Write(path, mix, video.Length, temp);
             File.Move(temp, path, overwrite: true);
         }
@@ -554,7 +582,7 @@ static class RecordingFinisher
     }
 
     private static string Readme(string folder, JournalEntry? recording, List<Video> videos, List<Track> tracks,
-        List<JournalEntry> entries, List<string> notes, List<string> dropped, AppSettings settings)
+        List<JournalEntry> entries, List<string> notes, List<string> dropped, AppSettings settings, EchoReport? echo)
     {
         long origin = videos.Select(v => v.Start).Concat(tracks.Select(t => t.Start)).DefaultIfEmpty(entries[0].Qpc).Min();
         string At(long qpc) => Clock(TimeSpan.FromTicks(Math.Max(0, qpc - origin)));
@@ -586,6 +614,7 @@ static class RecordingFinisher
         {
             string sound = video.SoundError != null ? $"No sound: adding it failed ({Cell(video.SoundError)})."
                 : mixed.Length == 0 ? "No sound: no audio was recorded."
+                : echo != null ? $"Its sound is {mixed} mixed, for watching, with the speakers' sound taken out of the microphone (see *Notes*)."
                 : $"Its sound is {mixed} mixed, for watching.";
             string end = video.Error != null ? $" The video stopped early: {Cell(video.Error)}." : "";
             string shared = string.Concat(video.Shares.Select(s => $" From {At(s.Start)} to {At(s.End)} it shows your screen share instead: {Cell(s.What)}."));
@@ -701,7 +730,8 @@ static class RecordingFinisher
     };
 
     /// <summary>recording.json: README.md's facts for programs, e.g. an analysis that decides which files to use.</summary>
-    private static string Manifest(JournalEntry? recording, List<Video> videos, List<Track> tracks, List<JournalEntry> entries, List<string> notes)
+    private static string Manifest(JournalEntry? recording, List<Video> videos, List<Track> tracks, List<JournalEntry> entries,
+        List<string> notes, EchoReport? echo)
     {
         long origin = videos.Select(v => v.Start).Concat(tracks.Select(t => t.Start)).DefaultIfEmpty(entries[0].Qpc).Min();
         double At(long qpc) => Math.Round(Math.Max(0, qpc - origin) / (double)TimeSpan.TicksPerSecond, 1);
@@ -721,6 +751,8 @@ static class RecordingFinisher
                 StartSeconds = At(video.Start),
                 LengthSeconds = Math.Round(video.Length.TotalSeconds, 1),
                 SoundIsMixOf = video.SoundError == null ? mixed?.Split(',') : null,
+                // The microphone's share of the sound has the speakers' sound the microphone picked up taken out.
+                EchoRemoved = video.SoundError == null ? echo : null,
                 ScreenShares = video.Shares.Count == 0 ? null
                     : video.Shares.Select(s => new { StartSeconds = At(s.Start), EndSeconds = At(s.End), Holds = s.What }).ToList(),
                 Error = video.Error ?? video.SoundError,

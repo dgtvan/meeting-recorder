@@ -25,7 +25,7 @@ recording folder that says what each file holds.
 
   | File | Content |
   |---|---|
-  | `video.mp4` | H.264 video, scaled down to 1080 lines when the source is taller, with `audio-system` and `audio-mic` mixed into one AAC track for watching |
+  | `video.mp4` | H.264 video, scaled down to 1080 lines when the source is taller, with `audio-system` and `audio-mic` mixed into one AAC track for watching (the speakers' echo taken out of the microphone, see [Audio](#audio)) |
   | `audio-system.m4a` | Everything the PC plays: every app, on every speaker or headset; in a call, the other participants. AAC 48 kHz stereo 128 kbps |
   | `audio-mic.m4a` | The microphone in use, following a change mid-recording. AAC 48 kHz mono 96 kbps |
   | `README.md` | What each file holds, where it starts on the recording's clock, how long it is and whether it has sound; which microphone was used when and why; every device change during the recording |
@@ -168,6 +168,15 @@ speakerphone before or during a meeting changes nothing:
   change, and switched within the same file when a different one is seen twice in a row (so a meeting app that
   reopens its microphone doesn't cause a switch back and forth); a microphone that stops (unplugged) is replaced at
   once. Muting in the meeting app keeps its microphone open, so it doesn't count as a change.
+- **Echo in the video's sound**: when a call is played on speakers, the microphone picks up the other participants
+  too, a little later than `audio-system` has them (~80 ms on a laptop's own speakers and microphone), and the two
+  mixed as recorded play every word of theirs twice. The meeting app cancels this for the call, but the microphone is
+  recorded as the device delivers it, so the finisher takes the speakers' sound out of the microphone before mixing it
+  into the videos (`EchoRemover`): it measures every 2 s how late the system audio arrives in the microphone, and
+  lowers each frequency of the microphone as far as it matches the system audio at that delay (about 25 dB of echo
+  removed; your own voice stays, a few dB quieter only while both sides talk at once). A headset leaks nothing, so
+  then the microphone is mixed in untouched. `audio-mic` itself always keeps the microphone as recorded; README.md's
+  notes and `recording.json` (`echo_removed` on the video) say when and how late the echo was found.
 
 Everything about the audio is logged for investigating a recording afterwards:
 

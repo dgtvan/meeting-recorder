@@ -34,6 +34,11 @@ account), don't deploy: run `build.cmd /quiet` instead and ask the user to run `
   files that drift apart play as an echo in the mixed video sound. Where each file sits on the clock and every
   correction made goes to `audio.log` once a minute and to README.md/`recording.json` (`AlignmentReport`) at the
   end; a file ending more than 0.25 s off raises a warning.
+- The videos' sound never mixes the raw microphone with the system audio when the microphone heard the speakers:
+  the finisher writes an echo-free copy of it first (`EchoRemover`: GCC-PHAT delay every 2 s, then per-frequency
+  coherence suppression; the delay drifts and steps by tens of ms during a call, which is why a subtracting filter
+  isn't used). `audio-mic` stays as recorded. Test it on a real call's `audio-system`/`audio-mic` (decoded to WAV),
+  not by playing sound in the room.
 - Windows' own meters are the reference for what a system audio file should hold (`PlaybackReport`, per device, in
   README.md/`recording.json`): a silent file whose devices played nothing all recording is right (an in-room meeting
   plays nothing on the PC), and only a device that played while the file stayed silent means the call's other side
