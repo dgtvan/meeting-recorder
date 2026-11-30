@@ -63,7 +63,13 @@ sealed record JournalEntry
 /// <param name="UnheardMinutes">Of those, the minutes the device played while the file recorded silence.</param>
 /// <param name="LoudestDb">The loudest the device's meter read, -100 for a device that played nothing at all.</param>
 /// <param name="LoudestAppDb">The loudest any one app's own meter on the device read.</param>
-sealed record PlaybackReport(string Device, int Minutes, int PlayingMinutes, int UnheardMinutes, double LoudestDb, double LoudestAppDb)
+/// <param name="AppSessionMinutes">
+/// Of <paramref name="Minutes"/>, those in which an app had sound open on the device. An app holds its sound open on
+/// the device it plays on even while it plays nothing, so this says what was possible, not what was heard: it is what
+/// keeps a silent file from being called right when the device may have played by a path nothing can measure.
+/// </param>
+sealed record PlaybackReport(string Device, int Minutes, int PlayingMinutes, int UnheardMinutes, double LoudestDb, double LoudestAppDb,
+    int AppSessionMinutes = 0)
 {
     /// <summary>Windows' meters saw no sound at all on this device: there was nothing for the file to record.</summary>
     [System.Text.Json.Serialization.JsonIgnore]
@@ -72,6 +78,7 @@ sealed record PlaybackReport(string Device, int Minutes, int PlayingMinutes, int
     /// <summary>One line per fact, for the log, the journal and README.md.</summary>
     public string Describe() => NothingPlayed
         ? $"Windows' own meters saw no sound on {Device} in any of the {Minutes} minute(s) checked, so this file's silence is the device's"
+          + (AppSessionMinutes > 0 ? $"; an app had sound open on it in {AppSessionMinutes} of them without the meter ever showing sound" : "")
         : $"Windows' own meters saw {Device} playing in {PlayingMinutes} of {Minutes} minute(s) checked, loudest {LoudestDb:0.0} dBFS"
           + (UnheardMinutes > 0 ? $"; in {UnheardMinutes} of them this file recorded silence" : "");
 }

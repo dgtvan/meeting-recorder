@@ -26,7 +26,8 @@ static class RecorderWorker
 
         RecordingTarget target;
         var output = new RecordingOutput(Value(args, "--folder"), Value(args, "--video-file") ?? RecordingSession.VideoFileName,
-            AudioFiles: !args.Contains("--no-audio-files"));
+            AudioFiles: !args.Contains("--no-audio-files"), SoftwareEncoder: args.Contains("--software-encoder"),
+            AudioStart: Value(args, "--audio-start") is { } clock ? long.Parse(clock) : null);
         try
         {
             target = ParseTarget(args);
@@ -128,6 +129,10 @@ static class RecorderWorker
             args += $" --folder \"{output.Folder}\"";
         if (output.VideoFileName != RecordingSession.VideoFileName)
             args += $" --video-file \"{output.VideoFileName}\"";
+        if (output.SoftwareEncoder)
+            args += " --software-encoder";
+        if (output.AudioStart is { } audioStart)
+            args += $" --audio-start {audioStart}";
         if (!output.AudioFiles)
             args += " --no-audio-files";
         if (target.AppProcessId is { } pid)

@@ -39,6 +39,12 @@ static class RecordingFinisher
     /// <summary>A screen share shorter than this isn't cut into the meeting's video: one started and cancelled at once.</summary>
     private static readonly TimeSpan MinShare = TimeSpan.FromSeconds(2);
 
+    /// <summary>
+    /// A picture is only called cut off when it falls this far short of the recording: a variable frame rate video's
+    /// last frame is always a little before the end, because a still screen produces no frames.
+    /// </summary>
+    private static readonly TimeSpan PictureShortfall = TimeSpan.FromSeconds(30);
+
     private const string CompressedAudioExtension = ".m4a";
     private const string SoundTempSuffix = ".sound.tmp";
     private const string CompositeTempSuffix = ".composite.tmp";
@@ -95,6 +101,8 @@ static class RecordingFinisher
         public long? End { get; set; }
         public string? Error { get; set; }
         public string? SoundError { get; set; }
+        /// <summary>How far the picture reaches, measured while its sound was added; short when it was cut off.</summary>
+        public TimeSpan? PictureLength { get; set; }
         /// <summary>A screen share: where the tray cut back to the meeting window (<see cref="JournalEntry.ShareEnd"/>).</summary>
         public long? ShareEnd { get; set; }
         /// <summary>The screen shares cut into this video.</summary>
@@ -246,6 +254,17 @@ static class RecordingFinisher
         }
         if (echoFree != null)
             TryDelete(echoFree);
+        foreach (var video in videos.Where(v => v.Error != null))
+        {
+            var later = videos.FirstOrDefault(v => v != video && v.Start >= video.Start + (video.PictureLength ?? video.Length).Ticks);
+            notes.Add($"`{video.File}` stopped early, {PictureEnd(video)} in: {video.Error} "
+                + (later != null
+                    ? $"The rest of the call is in `{later.File}`, which took over, and in the audio files."
+                    : "The rest of the call is in the audio files only; it has no picture.")
+                + (video.PictureLength != null && video.PictureLength < video.Length - PictureShortfall
+                    ? " Its sound carries on to the end of the recording, so it keeps playing after the picture stops."
+                    : ""));
+        }
 
         if (settings.CompressAudio)
         {
@@ -451,6 +470,10 @@ static class RecordingFinisher
                 main.Parts.Add(other.File);
                 main.Sources.AddRange(other.Sources);
                 main.Stats = Merge(main.Stats, other.Stats);
+                // Parts of one recorder share a start and an end, but a recorder that took over mid-recording wrote
+                // its own parts, which end later: the merged file lasts as long as the last of them.
+                main.Start = Math.Min(main.Start, other.Start);
+                main.End = Math.Max(main.End ?? main.Start, other.End ?? other.Start);
                 if (other.Stats?.Alignment is { } alignment)
                     main.Alignments.Add(alignment);
                 if (other.Stats?.Playback is { Minutes: > 0 } playback)
@@ -509,7 +532,7 @@ static class RecordingFinisher
             // Both files start together (one recorder opens them), so one offset fits both.
             long startFrame = (video.Start - audioStart) * AudioTrack.SampleRate / TimeSpan.TicksPerSecond;
             using (var mix = new SoundMix(Open(system), mic, startFrame))
-                VideoSoundMuxer.Write(path, mix, video.Length, temp);
+                video.PictureLength = VideoSoundMuxer.Write(path, mix, video.Length, temp);
             File.Move(temp, path, overwrite: true);
         }
         catch (Exception ex)
@@ -616,7 +639,11 @@ static class RecordingFinisher
                 : mixed.Length == 0 ? "No sound: no audio was recorded."
                 : echo != null ? $"Its sound is {mixed} mixed, for watching, with the speakers' sound taken out of the microphone (see *Notes*)."
                 : $"Its sound is {mixed} mixed, for watching.";
-            string end = video.Error != null ? $" The video stopped early: {Cell(video.Error)}." : "";
+            string end = video.Error != null
+                ? $" The video stopped early, {PictureEnd(video)} in: {Cell(video.Error)}"
+                  + (video.PictureLength != null && video.PictureLength < video.Length - PictureShortfall
+                      ? " The picture stops there; the sound carries on." : "")
+                : "";
             string shared = string.Concat(video.Shares.Select(s => $" From {At(s.Start)} to {At(s.End)} it shows your screen share instead: {Cell(s.What)}."));
             text.AppendLine($"| `{video.File}` | Picture of {Cell(video.Description ?? video.Target)}{(video.App != null ? $" ({video.App})" : "")}, "
                 + $"H.264.{shared} {sound}{end} | {At(video.Start)} | {Duration(video.Length)} |");
@@ -696,6 +723,9 @@ static class RecordingFinisher
         return text.ToString();
     }
 
+    /// <summary>How long a video's picture lasted, as README.md says it: measured when known, else the recorded span.</summary>
+    private static string PictureEnd(Video video) => Duration(video.PictureLength ?? video.Length);
+
     /// <summary>
     /// What it means that the microphone has speech while the system audio is silent: a note for README.md, and
     /// whether the user must act on it. Windows' own meters decide which it is. A device that played nothing for the
@@ -712,9 +742,24 @@ static class RecordingFinisher
         string silent = $"the microphone has {Duration(TimeSpan.FromSeconds(spoken))} of sound but the system audio only {heard:0} s";
         var played = system.Playbacks;
         if (played.Count > 0 && played.All(p => p.NothingPlayed))
-            return ($"Nothing was played on this PC: {silent}, and Windows' own meters saw no sound on "
-                + $"{string.Join(", ", played.Select(p => p.Device))} in any of the {played.Max(p => p.Minutes)} minute(s) "
-                + "checked. So nothing is missing from the recording: everyone heard was in the room, on the microphone.", false);
+        {
+            string meters = $"Windows' own meters saw no sound on {string.Join(", ", played.Select(p => p.Device))} in any of "
+                + $"the {played.Max(p => p.Minutes)} minute(s) checked";
+            // An app that had sound open on a device may have played through it all the same: some devices (USB
+            // speakerphones among them) are played by a path neither the meters nor a loopback can hear, so this
+            // silence can't be called right. It isn't warned about either: in an in-room meeting the meeting app
+            // holds the device open and plays nothing, and that is the common case.
+            var open = played.Where(p => p.AppSessionMinutes > 0).ToList();
+            if (open.Count == 0)
+                return ($"Nothing was played on this PC: {silent}, and {meters}. So nothing is missing from the "
+                    + "recording: everyone heard was in the room, on the microphone.", false);
+            return ($"Most likely nothing was played on this PC: {silent}, and {meters}, so everyone heard was in the "
+                + "room, on the microphone. One thing to check, though: an app had sound open on "
+                + $"{string.Join(", ", open.Select(p => $"{p.Device} ({p.AppSessionMinutes} of {p.Minutes} minute(s))"))}, "
+                + "and some devices, USB speakerphones among them, are played by a path neither Windows' meters nor "
+                + "this recording's loopback can hear. If you did hear the other participants on one of those devices, "
+                + "their voices are missing from this file and only the room is on the microphone.", false);
+        }
         string cause = played.FirstOrDefault(p => p.UnheardMinutes > 0) is { } unheard
             ? $" Windows' meters saw {unheard.Device} playing in {unheard.UnheardMinutes} of {unheard.Minutes} minute(s) "
               + "while this recording heard silence, so its sound reached the device by a path the loopback can't hear."
@@ -750,6 +795,9 @@ static class RecordingFinisher
                 App = video.App,
                 StartSeconds = At(video.Start),
                 LengthSeconds = Math.Round(video.Length.TotalSeconds, 1),
+                // Only worth saying when the picture is cut off: a variable frame rate video's last frame is always a little early.
+                PictureLengthSeconds = video.PictureLength is { } picture && picture < video.Length - PictureShortfall
+                    ? Math.Round(picture.TotalSeconds, 1) : (double?)null,
                 SoundIsMixOf = video.SoundError == null ? mixed?.Split(',') : null,
                 // The microphone's share of the sound has the speakers' sound the microphone picked up taken out.
                 EchoRemoved = video.SoundError == null ? echo : null,

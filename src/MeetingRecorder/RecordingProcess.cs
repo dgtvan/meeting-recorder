@@ -29,6 +29,12 @@ sealed class RecordingProcess
     /// <summary>Why the recording ended on its own when nothing went wrong, e.g. the window was closed.</summary>
     public string? EndNote { get; private set; }
 
+    /// <summary>
+    /// True once the worker started saving its files. A worker that exits without this died mid-recording (killed, or
+    /// a crash in the capture or encoder), so it wrote neither its files' end nor the reason into the journal.
+    /// </summary>
+    public bool StartedSaving => _savingSince != null;
+
     /// <summary>Raised once video and audio are capturing.</summary>
     public event Action<RecordingProcess>? Started;
 

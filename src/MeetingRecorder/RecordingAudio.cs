@@ -63,6 +63,7 @@ sealed class RecordingAudio
     // Windows' own meters for those devices, read on every check.
     private readonly Dictionary<AudioTrack, DeviceMeter> _meters = [];
     private long _start;
+    private readonly long? _joinClock;
     private readonly System.Windows.Forms.Timer _timer = new() { Interval = CheckMilliseconds };
     private AudioDeviceWatcher? _watcher;
     private AudioTrack? _microphone;
@@ -81,13 +82,35 @@ sealed class RecordingAudio
     /// <summary>The files written, by their names once saved.</summary>
     public IEnumerable<string> FileNamesUsed => _tracks.Select(t => t.FileName);
 
-    public RecordingAudio(SynchronizationContext ui, AppSettings settings, string folder, AppProcess? app, RecordingJournal journal)
+    /// <param name="joinClock">
+    /// The recording clock to join instead of starting a new one: set when this recorder took over from one that died
+    /// mid-recording, so its files line up with the files already in the folder instead of with themselves.
+    /// </param>
+    public RecordingAudio(SynchronizationContext ui, AppSettings settings, string folder, AppProcess? app, RecordingJournal journal,
+        long? joinClock = null)
     {
         _ui = ui;
         _settings = settings;
         _folder = folder;
         _app = app;
         _journal = journal;
+        _joinClock = joinClock;
+    }
+
+    /// <summary>
+    /// A file name nothing in the folder uses yet, numbered like the system audio parts. A recorder that took over
+    /// from one that died writes next to the files it left (its own are still .tmp until the folder is finished),
+    /// and the finisher mixes the parts of each kind together.
+    /// </summary>
+    private string FreeFile(string fileName, int from = 1)
+    {
+        string stem = Path.GetFileNameWithoutExtension(fileName), extension = Path.GetExtension(fileName);
+        for (int number = from; ; number++)
+        {
+            string name = number <= 1 ? $"{stem}{extension}" : $"{stem}-{number}{extension}";
+            if (!File.Exists(Path.Combine(_folder, name)) && !File.Exists(Path.Combine(_folder, RecordingSession.TempFileName(name))))
+                return name;
+        }
     }
 
     public void Start()
@@ -117,10 +140,11 @@ sealed class RecordingAudio
                 Warning?.Invoke("System audio is not being recorded: no output device is active. It is recorded once one is.");
         }
         if (_settings.MicrophoneDeviceId != AppSettings.DisabledDevice)
-            _microphone = new AudioTrack("mic", "Microphone", _folder, MicrophoneFileName, 1);
+            _microphone = new AudioTrack("mic", "Microphone", _folder, FreeFile(MicrophoneFileName), 1);
 
-        // One start time for every file, so a single offset lines them all up with a video.
-        _start = RecordingJournal.Now();
+        // One start time for every file, so a single offset lines them all up with a video. A recorder that took
+        // over from one that died joins that recording's clock instead, so every file in the folder shares it.
+        _start = _joinClock ?? RecordingJournal.Now();
         foreach (var track in loopbacks.Append(_microphone).OfType<AudioTrack>())
             AddTrack(track);
         foreach (var track in loopbacks)
@@ -159,8 +183,7 @@ sealed class RecordingAudio
         {
             if (_loopbacks.Count >= MaxSystemParts)
                 break;
-            string file = _loopbacks.Count == 0 ? SystemFileName : $"{Path.GetFileNameWithoutExtension(SystemFileName)}-{_loopbacks.Count + 1}.wav";
-            var track = new AudioTrack("system", "System audio", _folder, file, 2);
+            var track = new AudioTrack("system", "System audio", _folder, FreeFile(SystemFileName, _loopbacks.Count + 1), 2);
             _loopbacks[track] = (id, name);
             parts.Add(track);
         }
@@ -170,7 +193,7 @@ sealed class RecordingAudio
     private string SystemSource(AudioTrack track)
     {
         string name = _loopbacks[track].Name;
-        return track.FileName == SystemFileName
+        return track.FileName == SystemFileName || _loopbacks.Count == 1
             ? $"everything played on {name}"
             : $"everything played on {name}, another output device (a part of audio-system)";
     }
@@ -479,7 +502,8 @@ sealed class RecordingAudio
 
         string app = sound.App == null ? "no app's sound" : $"loudest app {sound.App} at {AudioDevices.Decibels(sound.AppPeak):0.0} dBFS";
         double device = AudioDevices.Decibels(sound.Device);
-        meter.Count(device, AudioDevices.Decibels(sound.AppPeak), playing: device >= DevicePlayingDb, unheard: device >= DevicePlayingDb && recorded <= PartSilentDb);
+        meter.Count(device, AudioDevices.Decibels(sound.AppPeak), playing: device >= DevicePlayingDb,
+            unheard: device >= DevicePlayingDb && recorded <= PartSilentDb, appSession: sound.App != null);
         var lines = new List<string> { $"Windows' meter for {name} this minute: {device:0.0} dBFS, {app}; this file recorded {recorded:0.0} dBFS" };
         if (device < DevicePlayingDb || recorded > PartSilentDb)
         {
@@ -551,6 +575,7 @@ sealed class RecordingAudio
         private int _minutes;
         private int _playingMinutes;
         private int _unheardMinutes;
+        private int _appSessionMinutes;
         private double _loudestDb = -100;
         private double _loudestAppDb = -100;
 
@@ -558,20 +583,22 @@ sealed class RecordingAudio
         public void Use(MMDevice reopened) => _device = reopened;
 
         /// <summary>Keeps one minute's comparison, for the report the recording ends with.</summary>
-        public void Count(double deviceDb, double appDb, bool playing, bool unheard)
+        public void Count(double deviceDb, double appDb, bool playing, bool unheard, bool appSession)
         {
             _minutes++;
             if (playing)
                 _playingMinutes++;
             if (unheard)
                 _unheardMinutes++;
+            if (appSession)
+                _appSessionMinutes++;
             _loudestDb = Math.Max(_loudestDb, deviceDb);
             _loudestAppDb = Math.Max(_loudestAppDb, appDb);
         }
 
         /// <summary>What Windows' meters said this device played over the whole recording.</summary>
         public PlaybackReport Report(string name) =>
-            new(name, _minutes, _playingMinutes, _unheardMinutes, Math.Round(_loudestDb, 1), Math.Round(_loudestAppDb, 1));
+            new(name, _minutes, _playingMinutes, _unheardMinutes, Math.Round(_loudestDb, 1), Math.Round(_loudestAppDb, 1), _appSessionMinutes);
 
         public void Sample()
         {

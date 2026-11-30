@@ -42,8 +42,9 @@ static unsafe class VideoSoundMuxer
     /// Writes <paramref name="outputPath"/>: the video of <paramref name="videoPath"/> with <paramref name="sound"/>
     /// (16-bit stereo, 48 kHz) as its sound, <paramref name="soundLength"/> long, starting with the first video frame.
     /// The sound may run past the last frame: a variable frame rate video gets no new frames while nothing changes.
+    /// Returns how far the picture itself reaches, which is short of the sound when the recording was cut off.
     /// </summary>
-    public static void Write(string videoPath, IWaveProvider sound, TimeSpan soundLength, string outputPath)
+    public static TimeSpan Write(string videoPath, IWaveProvider sound, TimeSpan soundLength, string outputPath)
     {
         var format = sound.WaveFormat;
         if (format.Encoding != WaveFormatEncoding.Pcm || format.BitsPerSample != 16 || format.Channels != 2)
@@ -78,6 +79,7 @@ static unsafe class VideoSoundMuxer
             long soundEnd = soundLength.Ticks;
             long soundWritten = 0;
             long? firstFrame = null;
+            long picture = 0;
             var buffer = new byte[(int)(format.AverageBytesPerSecond * (ChunkTicks / (double)TimeSpan.TicksPerSecond))];
             while (true)
             {
@@ -93,6 +95,7 @@ static unsafe class VideoSoundMuxer
                         firstFrame ??= time;
                         long at = time - firstFrame.Value;
                         soundWritten = WriteSound(writer, soundStream, sound, buffer, soundWritten, Math.Min(soundEnd, at + LeadTicks));
+                        picture = Math.Max(picture, at);
                         Check(((delegate* unmanaged<IntPtr, long, int>)Slot(sample, 36))(sample, at));
                         Check(((delegate* unmanaged<IntPtr, int, IntPtr, int>)Slot(writer, 6))(writer, videoStream, sample));
                     }
@@ -103,6 +106,8 @@ static unsafe class VideoSoundMuxer
                 }
                 else if ((flags & ReaderStreamTick) != 0 && firstFrame is { } first)
                 {
+                    // A tick says the picture is unchanged up to here, so it reaches this far as well.
+                    picture = Math.Max(picture, time - first);
                     Check(((delegate* unmanaged<IntPtr, int, long, int>)Slot(writer, 7))(writer, videoStream, time - first));
                 }
                 if ((flags & ReaderEndOfStream) != 0)
@@ -110,6 +115,7 @@ static unsafe class VideoSoundMuxer
             }
             WriteSound(writer, soundStream, sound, buffer, soundWritten, soundEnd);
             Check(((delegate* unmanaged<IntPtr, int>)Slot(writer, 11))(writer));
+            return TimeSpan.FromTicks(picture);
         }
         finally
         {

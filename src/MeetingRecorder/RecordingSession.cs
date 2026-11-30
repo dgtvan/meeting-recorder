@@ -41,7 +41,16 @@ sealed record RecordingTarget(string Name, IntPtr WindowHandle, string? DisplayD
 /// Where a recording writes: a new folder by default, or <see cref="Folder"/> when it shares one with the other
 /// recordings of an auto-recorded call, which record a video each and leave the separate audio files to one audio-only recording.
 /// </summary>
-sealed record RecordingOutput(string? Folder = null, string VideoFileName = RecordingSession.VideoFileName, bool AudioFiles = true);
+/// <param name="SoftwareEncoder">
+/// Encodes without the graphics card even when the settings allow it: set for a recording started again after the
+/// encoder failed, so the same failure doesn't end it a second time.
+/// </param>
+/// <param name="AudioStart">
+/// The recording clock (<see cref="RecordingJournal.Now"/>) the audio files join instead of starting their own: set
+/// for a recorder started again in a folder that already holds files, so everything in it stays on one clock.
+/// </param>
+sealed record RecordingOutput(string? Folder = null, string VideoFileName = RecordingSession.VideoFileName, bool AudioFiles = true,
+    bool SoftwareEncoder = false, long? AudioStart = null);
 
 /// <summary>
 /// One recording: video.mp4, recorded without sound, plus the separate audio files (<see cref="RecordingAudio"/>) as
@@ -219,7 +228,7 @@ sealed class RecordingSession
                 Framerate = _settings.VideoFramerate,
                 // Variable frame rate: static screens (slides, idle meetings) produce almost no encoder work.
                 IsFixedFramerate = false,
-                IsHardwareEncodingEnabled = _settings.UseHardwareEncoder,
+                IsHardwareEncodingEnabled = _settings.UseHardwareEncoder && !_output.SoftwareEncoder,
                 // Fragmented MP4 stays playable even if the app or PC dies mid-recording.
                 IsFragmentedMp4Enabled = true,
             },
@@ -322,7 +331,7 @@ sealed class RecordingSession
             });
         if (_output.AudioFiles)
         {
-            _audio = new RecordingAudio(_ui, _settings, FolderPath, App, _journal);
+            _audio = new RecordingAudio(_ui, _settings, FolderPath, App, _journal, _output.AudioStart);
             _audio.Warning += text => Warning?.Invoke(text);
             _audio.Log += text => Log?.Invoke(text);
             StartAudio(_audio);

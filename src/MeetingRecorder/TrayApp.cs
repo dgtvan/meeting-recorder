@@ -45,6 +45,10 @@ sealed class TrayApp : ApplicationContext, IAutoRecordHost
     private readonly List<AutoRecorder> _autoRecorders;
     private int _animationFrame;
     private readonly List<string> _problems = [];
+    /// <summary>How many times a recording by hand has been carried on after a failure, per recording folder.</summary>
+    private readonly Dictionary<string, int> _recoveriesByHand = [];
+    /// <summary>Tries per folder: a target that fails at once would otherwise be started over without end.</summary>
+    private const int MaxRecoveriesByHand = 10;
     private readonly EventWaitHandle _exitRequest = new(false, EventResetMode.AutoReset, @"Local\MeetingRecorder-Exit");
     private readonly EventWaitHandle _exitRefused = new(false, EventResetMode.AutoReset, @"Local\MeetingRecorder-ExitRefused");
     private readonly SynchronizationContext _ui;
@@ -500,7 +504,8 @@ sealed class TrayApp : ApplicationContext, IAutoRecordHost
     /// for an auto-recorded <paramref name="call"/>, into the call's folder. Returns false when it isn't started: the
     /// target is already being recorded, its window is gone, the app is exiting, or it failed.
     /// </summary>
-    private bool StartRecording(RecordingTarget target, MeetingCall? call = null)
+    private bool StartRecording(RecordingTarget target, MeetingCall? call = null, bool softwareEncoder = false,
+        long? audioStart = null, RecordingOutput? into = null)
     {
         if (_exitAfterStop || IsBeingRecorded(target))
             return false;
@@ -514,8 +519,12 @@ sealed class TrayApp : ApplicationContext, IAutoRecordHost
         ActiveRecording? recording = null;
         try
         {
-            string videoFile = call == null ? RecordingSession.VideoFileName : target.IsShare ? call.NextShareFile : call.NextVideoFile;
-            var output = call == null ? new RecordingOutput() : new RecordingOutput(call.Folder, videoFile, AudioFiles: target.IsAudioOnly);
+            string videoFile = into?.VideoFileName
+                ?? (call == null ? RecordingSession.VideoFileName : target.IsShare ? call.NextShareFile : call.NextVideoFile);
+            var output = into ?? (call == null
+                ? new RecordingOutput(SoftwareEncoder: softwareEncoder, AudioStart: audioStart)
+                : new RecordingOutput(call.Folder, videoFile, AudioFiles: target.IsAudioOnly, SoftwareEncoder: softwareEncoder,
+                    AudioStart: audioStart));
             var process = new RecordingProcess(_ui, target, output);
             var added = recording = new ActiveRecording(process, target, call, videoFile);
             if (call != null && target.IsAudioOnly)
@@ -600,6 +609,8 @@ sealed class TrayApp : ApplicationContext, IAutoRecordHost
             ExitIfDone();
             return;
         }
+        if (error != null)
+            NoteVideoDied(recording, error);
         if (recording.Call is { } call)
         {
             call.Recorder.OnRecordingFinished(recording, error);
@@ -607,6 +618,9 @@ sealed class TrayApp : ApplicationContext, IAutoRecordHost
             return;
         }
 
+        // A recording started by hand that failed is carried on in the same folder, so the rest of it is still recorded.
+        if (error != null && RecoverByHand(recording, error))
+            return;
         if (error != null)
             AddProblem($"Recording failed: {error}");
         // Whatever was saved, even of a failed recording, gets its sound and README.md.
@@ -616,6 +630,66 @@ sealed class TrayApp : ApplicationContext, IAutoRecordHost
             AddProblem($"Could not finish saving {session.FolderPath}: the folder wasn't found. The video may not play to "
                 + "the end until it's finished; the app finishes it the next time it starts.");
         ExitIfDone();
+    }
+
+    /// <summary>
+    /// Writes the end of a video whose worker died before it could: without it the finisher takes the video as lasting
+    /// to the end of the recording and README.md says nothing about the picture stopping early.
+    /// </summary>
+    private void NoteVideoDied(ActiveRecording recording, string error)
+    {
+        if (recording.IsAudio || recording.Process.StartedSaving || recording.Process.CapturedFor == null
+            || recording.Process.FolderPath is not { } folder || !Directory.Exists(folder))
+            return;
+        new RecordingJournal(folder, "call").Write(new JournalEntry
+        {
+            Kind = JournalEntry.VideoEnd, File = recording.VideoFile, Error = error,
+        });
+    }
+
+    /// <summary>
+    /// Carries on a recording started by hand whose worker failed: a new worker records the same target into the same
+    /// folder, as the folder's next video file and on the same clock, so only the moment of the failure is missing
+    /// instead of the rest of the recording. Without the graphics card's encoder, which is what fails. Returns false
+    /// when there is nothing to carry on: the app is exiting, the folder or the target is gone, or it has failed
+    /// <see cref="MaxRecoveriesByHand"/> times already.
+    /// </summary>
+    private bool RecoverByHand(ActiveRecording recording, string error)
+    {
+        if (_exitAfterStop || recording.IsFinishing || recording.Process.FolderPath is not { } folder
+            || !Directory.Exists(folder))
+            return false;
+        int done = _recoveriesByHand.GetValueOrDefault(folder);
+        if (done >= MaxRecoveriesByHand)
+            return false;
+        string videoFile = NextVideoFile(folder);
+        var into = new RecordingOutput(folder, videoFile, AudioFiles: true, SoftwareEncoder: true,
+            AudioStart: AudioClock(folder));
+        if (!StartRecording(recording.Target, null, into: into))
+            return false;
+        _recoveriesByHand[folder] = done + 1;
+        WarningLog.Append($"Recording {Path.GetFileName(folder)} failed: {error} Recording \"{recording.Target.Name}\" "
+            + $"again at once as {videoFile}.");
+        return true;
+    }
+
+    /// <summary>The folder's next free numbered video file (video-2.mp4, video-3.mp4, ...).</summary>
+    private static string NextVideoFile(string folder)
+    {
+        for (int number = 2; ; number++)
+        {
+            string name = RecordingSession.NumberedVideoFileName(number);
+            if (!File.Exists(Path.Combine(folder, name)) && !File.Exists(Path.Combine(folder, RecordingSession.TempFileName(name))))
+                return name;
+        }
+    }
+
+    /// <summary>The clock the folder's files are on, so audio recorded from now on lines up with them.</summary>
+    private static long? AudioClock(string folder)
+    {
+        var entries = RecordingJournal.ReadAll(folder);
+        var starts = entries.Where(e => e.Kind == JournalEntry.TrackStart).Select(e => e.Qpc).ToList();
+        return starts.Count > 0 ? starts.Min() : entries.Count > 0 ? entries.Min(e => e.Qpc) : null;
     }
 
     /// <summary>
@@ -710,7 +784,8 @@ sealed class TrayApp : ApplicationContext, IAutoRecordHost
 
     string IAutoRecordHost.EnsureRecordingsRoot() => EnsureRoot();
 
-    bool IAutoRecordHost.StartRecording(RecordingTarget target, MeetingCall call) => StartRecording(target, call);
+    bool IAutoRecordHost.StartRecording(RecordingTarget target, MeetingCall call, bool softwareEncoder, long? audioStart) =>
+        StartRecording(target, call, softwareEncoder, audioStart);
 
     void IAutoRecordHost.StopRecording(ActiveRecording recording) => StopRecording(recording);
 

@@ -13,8 +13,12 @@ interface IAutoRecordHost
     /// <summary>Creates the recordings folder if needed and returns it.</summary>
     string EnsureRecordingsRoot();
 
-    /// <summary>Starts recording a window or a call's audio into the call's folder; false when it didn't start.</summary>
-    bool StartRecording(RecordingTarget target, MeetingCall call);
+    /// <summary>
+    /// Starts recording a window or a call's audio into the call's folder; false when it didn't start.
+    /// <paramref name="softwareEncoder"/> encodes without the graphics card, for a window recorded again after its
+    /// encoder failed; <paramref name="audioStart"/> is the clock the audio files join, for one started again mid-call.
+    /// </summary>
+    bool StartRecording(RecordingTarget target, MeetingCall call, bool softwareEncoder = false, long? audioStart = null);
 
     void StopRecording(ActiveRecording recording);
 
@@ -49,6 +53,16 @@ sealed class AutoRecorder(IMeetingApp app, IAutoRecordHost host)
 {
     /// <summary>How often <see cref="Check"/> is called.</summary>
     public const int CheckMilliseconds = 3000;
+    /// <summary>
+    /// How many times one call's recordings are started again after one of them failed part way through. A capture or
+    /// encoder that fails at once would otherwise record nothing but a few seconds over and over.
+    /// </summary>
+    private const int MaxRecoveries = 10;
+    /// <summary>
+    /// How many times a recording that failed before its first frame is started again in one call: fewer, because a
+    /// window that cannot be captured at all fails at once, every time.
+    /// </summary>
+    private const int MaxStartRetries = 3;
     // A call must be seen twice to start (skips a quick device test) and be gone four times in a row to stop (rides
     // out a device switch mid-call).
     private const int CallStartedChecks = 2;
@@ -76,6 +90,11 @@ sealed class AutoRecorder(IMeetingApp app, IAutoRecordHost host)
     private Rectangle? _unmatchedShare;
     // A share that failed to record isn't tried again until the user shares something else.
     private RecordingTarget? _failedShare;
+    // Window recordings of this call started again after one failed, and whether to leave the graphics card's encoder
+    // alone for the rest of the call.
+    private int _recoveries;
+    private int _startRetries;
+    private bool _softwareEncoder;
 
     public IMeetingApp App => app;
 
@@ -285,7 +304,7 @@ sealed class AutoRecorder(IMeetingApp app, IAutoRecordHost host)
             host.StartRecording(RecordingTarget.ForAudio($"{app.DisplayName} call \"{window.Title}\"", meetingApp?.Id), _call);
         }
         _log.Append($"Recording window {window.Handle} \"{window.Title}\" as {_call.NextVideoFile}");
-        return host.StartRecording(RecordingTarget.ForWindow(window), _call);
+        return host.StartRecording(RecordingTarget.ForWindow(window), _call, _softwareEncoder);
     }
 
     /// <summary>Stops every recording of the current call; its folder is tidied up once the last one is saved.</summary>
@@ -297,6 +316,9 @@ sealed class AutoRecorder(IMeetingApp app, IAutoRecordHost host)
         _call = null;
         _share = null;
         _shareGone = null;
+        _recoveries = 0;
+        _startRetries = 0;
+        _softwareEncoder = false;
         WatchShares(false);
         _noWindowChecks = 0;
         call.Ended = true;
@@ -332,6 +354,12 @@ sealed class AutoRecorder(IMeetingApp app, IAutoRecordHost host)
                 _failedShare = recording.Target;
             host.AddProblem($"Your screen share was not recorded: {error}");
         }
+        else if (error != null && Recover(recording, error))
+        {
+            // Logged, not raised: the rest of the call is being recorded, and README.md says where it was cut off.
+            WarningLog.Append($"{app.DisplayName} recording {(recording.IsAudio ? "audio" : recording.VideoFile)} "
+                + $"({recording.Target.Name}) failed: {error} Recording it again at once.");
+        }
         else if (error != null)
         {
             bool neverStarted = !recording.IsAudio && recording.Process.CapturedFor == null;
@@ -349,6 +377,55 @@ sealed class AutoRecorder(IMeetingApp app, IAutoRecordHost host)
                 host.AddProblem($"Recording failed: {error}");
         }
         FinishCallIfSaved(call);
+    }
+
+    /// <summary>
+    /// Records what a failed recording was recording again, at once, while the call is still running: the call's audio
+    /// into the same folder on the same clock, or a meeting window as the call's next video file, which the next
+    /// <see cref="Check"/> starts within seconds. The rest of the call is then recorded instead of lost. A window is
+    /// recorded again without the graphics card's encoder, because that is what fails. Returns false when there is
+    /// nothing to recover: the call or the window is gone, the app is exiting, or the call has used up its tries.
+    /// </summary>
+    private bool Recover(ActiveRecording recording, string error)
+    {
+        if (recording.IsShare || recording.Call != _call || _call is not { Ended: false } call || host.IsExiting)
+            return false;
+        if (!recording.IsAudio && !IsMeetingWindowOpen(recording.Target.WindowHandle))
+            return false;
+        // A recording that never got a frame is a different failure from one cut off mid-call, and gets fewer tries.
+        if (recording.Process.CapturedFor == null)
+        {
+            if (++_startRetries > MaxStartRetries)
+                return false;
+        }
+        else if (++_recoveries > MaxRecoveries)
+        {
+            _log.Append($"{(recording.IsAudio ? "The call's audio" : recording.VideoFile)} failed and was not recorded "
+                + $"again: this call has already started {MaxRecoveries} recording(s) over.");
+            return false;
+        }
+
+        if (recording.IsAudio)
+        {
+            _log.Append($"The call's audio stopped ({error}); recording it again into the same folder, on the same clock.");
+            return host.StartRecording(recording.Target, call, audioStart: AudioClock(call));
+        }
+        _softwareEncoder = true;
+        _tried.Remove(recording.Target.WindowHandle);
+        _log.Append($"{recording.VideoFile} failed ({error}); recording \"{recording.Target.Name}\" again as "
+            + $"{call.NextVideoFile}, without the graphics card's encoder.");
+        return true;
+    }
+
+    /// <summary>
+    /// The clock the call's files are on: the first moment one of its audio files started, from the journals. Audio
+    /// recorded from now on joins it, so every file in the folder still lines up with the videos.
+    /// </summary>
+    private static long? AudioClock(MeetingCall call)
+    {
+        var entries = RecordingJournal.ReadAll(call.Folder);
+        var starts = entries.Where(e => e.Kind == JournalEntry.TrackStart).Select(e => e.Qpc).ToList();
+        return starts.Count > 0 ? starts.Min() : entries.Count > 0 ? entries.Min(e => e.Qpc) : null;
     }
 
     /// <summary>
