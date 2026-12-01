@@ -53,6 +53,9 @@ static class RecordingFinisher
     private const int StereoAacBitrate = 128_000;
     private const int MonoAacBitrate = 96_000;
 
+    /// <summary>How often a long stage says how far it has got, so a stuck finisher can be told from a slow one.</summary>
+    private static readonly TimeSpan ProgressEvery = TimeSpan.FromSeconds(2);
+
     public static int Run(string[] args)
     {
         if (!AppPaths.TryInitialize(args))
@@ -145,6 +148,7 @@ static class RecordingFinisher
         if (RecordingSession.FinalizeFiles(folder) is { } renameError)
             report("warning", renameError);
 
+        report("progress", "reading the recording's files");
         foreach (string wav in Directory.EnumerateFiles(folder, "*.wav"))
         {
             if (RepairWav(wav) is { } repaired)
@@ -235,7 +239,8 @@ static class RecordingFinisher
             echoFree = Path.Combine(folder, microphone.File + EchoFreeTempSuffix);
             try
             {
-                echo = EchoRemover.Write(Path.Combine(folder, system.File), Path.Combine(folder, microphone.File), echoFree);
+                echo = EchoRemover.Write(Path.Combine(folder, system.File), Path.Combine(folder, microphone.File), echoFree,
+                    Ticks("taking the speakers' sound out of the microphone", report));
             }
             catch (Exception ex)
             {
@@ -270,6 +275,7 @@ static class RecordingFinisher
         {
             foreach (var track in tracks)
             {
+                report("progress", $"compressing {track.File}");
                 if (CompressAudio(folder, track.File) is { } compressError)
                     report("warning", compressError);
                 else
@@ -281,6 +287,7 @@ static class RecordingFinisher
         {
             try
             {
+                report("progress", $"writing {ReadmeFileName}");
                 File.WriteAllText(Path.Combine(folder, ReadmeFileName), Readme(folder, recording, videos, tracks, entries, notes, dropped, settings, echo));
                 File.WriteAllText(Path.Combine(folder, ManifestFileName), Manifest(recording, videos, tracks, entries, notes, echo));
             }
@@ -393,7 +400,9 @@ static class RecordingFinisher
                 cuts.Add(new(start, i + 1));
                 cuts.Add(new(end, 0));
             }
-            VideoCompositor.Write(inputs, cuts, frameSize, settings.VideoQuality, temp);
+            var tick = Ticks($"cutting {shares.Count} screen share(s) into {main.File}", report);
+            long span = Math.Max(1, (main.End ?? main.Start) - main.Start);
+            VideoCompositor.Write(inputs, cuts, frameSize, settings.VideoQuality, temp, at => tick(at.Ticks / (double)span));
             File.Move(temp, mainPath, overwrite: true);
         }
         catch (Exception ex)
@@ -427,6 +436,7 @@ static class RecordingFinisher
             return;
         var main = parts[0];
         var others = parts.Where(t => t != main).ToList();
+        report("progress", $"mixing {parts.Count} {kind} audio files into {main.File}");
         string path = Path.Combine(folder, main.File);
         string temp = path + SoundTempSuffix;
         try
@@ -529,10 +539,14 @@ static class RecordingFinisher
             long audioStart = (system ?? microphone)!.Start;
             WaveStream? Open(Track? track) => track == null ? null : new WaveFileReader(Path.Combine(folder, track.File));
             WaveStream? mic = echoFreeMicrophone != null ? new WaveFileReader(echoFreeMicrophone) : Open(microphone);
+            WaveStream? sound = Open(system);
             // Both files start together (one recorder opens them), so one offset fits both.
             long startFrame = (video.Start - audioStart) * AudioTrack.SampleRate / TimeSpan.TicksPerSecond;
-            using (var mix = new SoundMix(Open(system), mic, startFrame))
-                video.PictureLength = VideoSoundMuxer.Write(path, mix, video.Length, temp);
+            // A mix that can't be made (the files' formats don't go together) would otherwise leave the audio files
+            // open for as long as the finisher runs, and they could then not be compressed.
+            using (var mix = Mix(sound, mic, startFrame))
+                video.PictureLength = VideoSoundMuxer.Write(path, mix, video.Length, temp,
+                    Ticks($"adding the sound to {video.File}", report));
             File.Move(temp, path, overwrite: true);
         }
         catch (Exception ex)
@@ -540,6 +554,21 @@ static class RecordingFinisher
             TryDelete(temp);
             video.SoundError = ex.Message;
             report("warning", $"{video.File} in {Path.GetFileName(folder)} has no sound (the separate audio files are fine): {ex.Message}");
+        }
+    }
+
+    /// <summary>Opens the mix of the two tracks, closing them if they don't go together.</summary>
+    private static SoundMix Mix(WaveStream? system, WaveStream? microphone, long startFrame)
+    {
+        try
+        {
+            return new SoundMix(system, microphone, startFrame);
+        }
+        catch
+        {
+            system?.Dispose();
+            microphone?.Dispose();
+            throw;
         }
     }
 
@@ -893,6 +922,23 @@ static class RecordingFinisher
     private static string Line(string text) => text.ReplaceLineEndings(" ");
 
     private static string Cell(string text) => Line(text).Replace("|", "\\|");
+
+    /// <summary>
+    /// Reports a long stage and how far it has got, as "&lt;stage&gt; (42%)", at most every <see cref="ProgressEvery"/>.
+    /// The tray gives up on a finisher that reports nothing for minutes, and shows the stage while it works.
+    /// </summary>
+    private static Action<double> Ticks(string stage, Action<string, string> report)
+    {
+        var since = System.Diagnostics.Stopwatch.StartNew();
+        report("progress", stage);
+        return done =>
+        {
+            if (since.Elapsed < ProgressEvery)
+                return;
+            since.Restart();
+            report("progress", $"{stage} ({Math.Clamp(done, 0, 1):P0})");
+        };
+    }
 
     private static void TryDelete(string path)
     {

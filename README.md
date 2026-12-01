@@ -41,6 +41,10 @@ recording folder that says what each file holds.
   `audio-system.wav.tmp`, ...); they get their final names once saving is done. Each recorder also keeps a journal
   (`*.journal.jsonl`) in the folder, which the finisher turns into README.md and deletes; a folder whose finisher
   never ran (the app was killed) is finished the next time the app starts.
+  The finisher says which stage it is on and how far it has got every couple of seconds; the tray shows that while
+  it saves and logs each stage. If it stops reporting for 5 minutes it is taken as stuck and stopped, and finishing
+  the folder is started again at once (two more tries) - its files are all still there, so a second run gets through
+  what a stuck one left. Only when those tries fail too does a warning say the files may be incomplete.
 
 Recordings go to `%USERPROFILE%\Videos\Meeting Recordings` by default. Change it with *Change recordings folder...* in the
 tray menu (only while idle); new recordings go to the new folder, existing ones stay where they are.
@@ -58,7 +62,7 @@ starts with none, and the log keeps the earlier ones.
 
 It's raised when:
 - a recording fails to start, stops by itself, or the recorder crashes or hangs (30 s to start; 2 min plus 5 s per
-  recorded minute to save); a meeting window that fails in an auto-recorded call's first 30 s is raised only once the
+  recorded minute to save; finishing may take as long as it needs as long as it keeps reporting progress); a meeting window that fails in an auto-recorded call's first 30 s is raised only once the
   call lasts longer, since Teams briefly shows a call's window again just after it ends;
 - an auto-recorded call has only one side: the microphone has sound but the system audio is (nearly) silent, so the
   other participants are missing (README.md says so too). Not when Windows' own meters saw no sound on any output
@@ -71,8 +75,10 @@ It's raised when:
 - the recordings drive has less than 2 GB free;
 - the app hits an unexpected error.
 
-Things that need no action don't raise it: a normal save, or a window recording that ends because the
-window was closed.
+Things that need no action don't raise it: a normal save, a window recording that ends because the
+window was closed, or something that failed and is being recorded or saved again (a window, the call's audio, a
+screen share, or finishing the folder) - those go to `warnings.log` and `meetings.log`, and README.md says where a
+recording was cut off.
 
 ## Resource use
 

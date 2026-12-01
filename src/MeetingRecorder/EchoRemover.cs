@@ -51,16 +51,17 @@ static class EchoRemover
     /// <summary>
     /// Writes <paramref name="target"/>: the microphone file without the speakers' sound, the same length and format.
     /// Returns what was found, or null when the microphone didn't pick up the speakers (nothing is written then).
+    /// <paramref name="progress"/> is told how much of the work is done (0 to 1), as an hour of sound takes a while.
     /// </summary>
-    public static EchoReport? Write(string systemWav, string microphoneWav, string target)
+    public static EchoReport? Write(string systemWav, string microphoneWav, string target, Action<double>? progress = null)
     {
         int sampleRate;
         using (var reader = new WaveFileReader(microphoneWav))
             sampleRate = reader.WaveFormat.SampleRate;
-        var delays = FindDelays(systemWav, microphoneWav, sampleRate);
+        var delays = FindDelays(systemWav, microphoneWav, sampleRate, progress);
         if (delays.Found.Count < MinEchoWindows)
             return null;
-        Suppress(systemWav, microphoneWav, target, sampleRate, delays);
+        Suppress(systemWav, microphoneWav, target, sampleRate, delays, progress);
         var found = delays.Found.Order().ToList();
         int Ms(double quantile) => (int)Math.Round(found[(int)(quantile * (found.Count - 1))] * 1000.0 / sampleRate);
         return new EchoReport(Math.Round(found.Count * DelayStepSeconds), Ms(0.5), Ms(0.05), Ms(0.95));
@@ -78,7 +79,7 @@ static class EchoRemover
             (int)Math.Clamp(Math.Round((sample / (double)sampleRate - DelayWindowSeconds / 2) / DelayStepSeconds), 0, Samples.Length - 1);
     }
 
-    private static Delays FindDelays(string systemWav, string microphoneWav, int sampleRate)
+    private static Delays FindDelays(string systemWav, string microphoneWav, int sampleRate, Action<double>? progress)
     {
         int rate = sampleRate / Decimation;
         int window = (int)(DelayWindowSeconds * rate);
@@ -103,6 +104,8 @@ static class EchoRemover
         long length = Math.Min(system.Length, microphone.Length);
         for (long start = before; start + window + after <= length; start += step)
         {
+            // The delay search is the first half of the work, the suppression the second.
+            progress?.Invoke(0.5 * start / Math.Max(1, length));
             ReadOnlySpan<float> x = system.Get(start, window);
             if (MeanSquare(x) < MinPower)
             {
@@ -173,7 +176,8 @@ static class EchoRemover
         return new Delays { Samples = samples, Active = active, Found = raw.OfType<int>().ToList() };
     }
 
-    private static void Suppress(string systemWav, string microphoneWav, string target, int sampleRate, Delays delays)
+    private static void Suppress(string systemWav, string microphoneWav, string target, int sampleRate, Delays delays,
+        Action<double>? progress)
     {
         const int bins = FrameLength / 2 + 1;
         var fft = new Fft(FrameLength);
@@ -201,6 +205,7 @@ static class EchoRemover
         var pcm = new byte[Hop * 2];
         for (long start = -Hop; start < length; start += Hop)
         {
+            progress?.Invoke(0.5 + 0.5 * Math.Max(0, start) / Math.Max(1, length));
             int w = delays.Window(start + FrameLength / 2, sampleRate);
             bool active = delays.Active[w];
             ReadOnlySpan<float> x = system.Get(start - delays.Samples[w], FrameLength);

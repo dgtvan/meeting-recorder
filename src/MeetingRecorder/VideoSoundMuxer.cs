@@ -43,8 +43,10 @@ static unsafe class VideoSoundMuxer
     /// (16-bit stereo, 48 kHz) as its sound, <paramref name="soundLength"/> long, starting with the first video frame.
     /// The sound may run past the last frame: a variable frame rate video gets no new frames while nothing changes.
     /// Returns how far the picture itself reaches, which is short of the sound when the recording was cut off.
+    /// <paramref name="progress"/> is told how much of the recording is written (0 to 1), as an hour takes a while.
     /// </summary>
-    public static TimeSpan Write(string videoPath, IWaveProvider sound, TimeSpan soundLength, string outputPath)
+    public static TimeSpan Write(string videoPath, IWaveProvider sound, TimeSpan soundLength, string outputPath,
+        Action<double>? progress = null)
     {
         var format = sound.WaveFormat;
         if (format.Encoding != WaveFormatEncoding.Pcm || format.BitsPerSample != 16 || format.Channels != 2)
@@ -96,6 +98,7 @@ static unsafe class VideoSoundMuxer
                         long at = time - firstFrame.Value;
                         soundWritten = WriteSound(writer, soundStream, sound, buffer, soundWritten, Math.Min(soundEnd, at + LeadTicks));
                         picture = Math.Max(picture, at);
+                        progress?.Invoke(soundEnd > 0 ? at / (double)soundEnd : 0);
                         Check(((delegate* unmanaged<IntPtr, long, int>)Slot(sample, 36))(sample, at));
                         Check(((delegate* unmanaged<IntPtr, int, IntPtr, int>)Slot(writer, 6))(writer, videoStream, sample));
                     }
@@ -108,6 +111,7 @@ static unsafe class VideoSoundMuxer
                 {
                     // A tick says the picture is unchanged up to here, so it reaches this far as well.
                     picture = Math.Max(picture, time - first);
+                    progress?.Invoke(soundEnd > 0 ? (time - first) / (double)soundEnd : 0);
                     Check(((delegate* unmanaged<IntPtr, int, long, int>)Slot(writer, 7))(writer, videoStream, time - first));
                 }
                 if ((flags & ReaderEndOfStream) != 0)

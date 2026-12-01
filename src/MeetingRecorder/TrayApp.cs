@@ -21,9 +21,9 @@ sealed class TrayApp : ApplicationContext, IAutoRecordHost
     private const long LowDiskSpaceBytes = 2L << 30;
     private static readonly TimeSpan StartTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan SaveTimeout = TimeSpan.FromMinutes(2);
-    // Mixing the sound into the videos and compressing three audio files takes about 5 s per recorded minute.
-    // Cutting a screen share into the video re-encodes it, about 5 s per minute of a call.
-    private static readonly TimeSpan FinishTimePerMinute = TimeSpan.FromSeconds(30);
+    // Finishing says how far it has got every few seconds, so it is judged by that and not by how long it may take:
+    // a 1-hour recording whose finishing was given up on after 32 minutes was stuck, not slow, and finished in 2.
+    private static readonly TimeSpan FinishStallLimit = TimeSpan.FromMinutes(5);
     // A folder touched more recently than this may still be written by a recorder of an app that was killed.
     private static readonly TimeSpan UnfinishedQuietTime = TimeSpan.FromMinutes(2);
 
@@ -56,6 +56,11 @@ sealed class TrayApp : ApplicationContext, IAutoRecordHost
     private readonly AudioDeviceWatcher? _deviceWatcher;
     // What to say when a recording started by hand is saved, e.g. that its window was closed; kept while it is finished.
     private readonly Dictionary<ActiveRecording, string?> _finishNotes = [];
+    // What each finisher last reported it was doing, for the tray's text and the log.
+    private readonly Dictionary<ActiveRecording, string> _finishProgress = [];
+    /// <summary>How many times finishing a folder was started again after it failed or got stuck, per folder.</summary>
+    private readonly Dictionary<string, int> _finishAttempts = [];
+    private const int MaxFinishRetries = 2;
     private bool _lowDiskReported;
     private string? _lastFolder;
     private bool _exitAfterStop;
@@ -227,7 +232,9 @@ sealed class TrayApp : ApplicationContext, IAutoRecordHost
         {
             RecordingPhase.Starting => $"Starting: {r.Process.TargetName}",
             RecordingPhase.Recording => $"Recording since {r.Process.StartedAt:HH:mm}: {r.Process.TargetName}",
-            _ => $"Saving (not finished yet): {r.Process.TargetName}",
+            _ => _finishProgress.TryGetValue(r, out string? doing)
+                ? $"Saving ({Stage(doing)}): {r.Process.TargetName}"
+                : $"Saving (not finished yet): {r.Process.TargetName}",
         }));
         if (hasProblem)
             text = "NEEDS ATTENTION (open the menu)\n" + text;
@@ -290,19 +297,22 @@ sealed class TrayApp : ApplicationContext, IAutoRecordHost
         foreach (var recording in _recordings.ToList())
         {
             TimeSpan inPhase = DateTime.UtcNow - recording.PhaseSince;
+            TimeSpan quiet = DateTime.UtcNow - recording.LastProgress;
             if (recording.Phase == RecordingPhase.Starting && inPhase > StartTimeout)
                 recording.Process.Kill($"Recording did not start within {StartTimeout.TotalSeconds:0} seconds.");
-            else if (recording.Phase == RecordingPhase.Saving && inPhase > SaveLimit(recording))
+            else if (recording.Phase == RecordingPhase.Saving && recording.IsFinishing && quiet > FinishStallLimit)
+                recording.Process.Kill($"Finishing got stuck: nothing happened for {quiet.TotalMinutes:0} minutes"
+                    + (_finishProgress.TryGetValue(recording, out string? doing) ? $" while {Stage(doing)}." : "."));
+            else if (recording.Phase == RecordingPhase.Saving && !recording.IsFinishing && inPhase > SaveLimit(recording))
                 recording.Process.Kill($"Saving did not finish within {SaveLimit(recording).TotalMinutes:0} minutes; the files may be incomplete.");
         }
         if (_recordings.Any(r => r.Phase == RecordingPhase.Recording))
             CheckDiskSpace();
     }
 
-    /// <summary>Saving and finishing take longer the longer the recording is.</summary>
-    private static TimeSpan SaveLimit(ActiveRecording recording) => recording.IsFinishing
-        ? SaveTimeout + FinishTimePerMinute * recording.RecordedFor.TotalMinutes
-        : SaveTimeout + TimeSpan.FromSeconds(Math.Max(0, (recording.PhaseSince.ToLocalTime() - recording.Process.StartedAt).TotalMinutes) * 5);
+    /// <summary>A worker's saving takes longer the longer it recorded; finishing is judged by its progress instead.</summary>
+    private static TimeSpan SaveLimit(ActiveRecording recording) =>
+        SaveTimeout + TimeSpan.FromSeconds(Math.Max(0, (recording.PhaseSince.ToLocalTime() - recording.Process.StartedAt).TotalMinutes) * 5);
 
     private void CheckDiskSpace()
     {
@@ -625,7 +635,7 @@ sealed class TrayApp : ApplicationContext, IAutoRecordHost
             AddProblem($"Recording failed: {error}");
         // Whatever was saved, even of a failed recording, gets its sound and README.md.
         if (session.FolderPath != null && Directory.Exists(session.FolderPath))
-            StartFinishing(session.FolderPath, auto: false, null, session.CapturedFor ?? TimeSpan.Zero, session.EndNote);
+            StartFinishing(session.FolderPath, auto: false, null, session.EndNote);
         else if (session.FolderPath != null)
             AddProblem($"Could not finish saving {session.FolderPath}: the folder wasn't found. The video may not play to "
                 + "the end until it's finished; the app finishes it the next time it starts.");
@@ -696,17 +706,18 @@ sealed class TrayApp : ApplicationContext, IAutoRecordHost
     /// Finishes a recording folder in a <see cref="RecordingFinisher"/> process, shown as saving until it is done. Runs
     /// while the app is exiting too, so nothing is left half done.
     /// </summary>
-    private void StartFinishing(string folder, bool auto, MeetingCall? call, TimeSpan recordedFor, string? endNote = null)
+    private void StartFinishing(string folder, bool auto, MeetingCall? call, string? endNote = null)
     {
         var process = RecordingProcess.ForFinishing(_ui, folder, auto);
         var finishing = new ActiveRecording(process, new RecordingTarget(Path.GetFileName(folder), IntPtr.Zero, null), call, "")
         {
             IsFinishing = true,
-            RecordedFor = recordedFor,
+            FinishAuto = auto,
         };
         finishing.Enter(RecordingPhase.Saving);
         process.Warning += (_, text) => AddProblem(text);
         process.Log += (_, text) => call?.Recorder.LogFinishing(text);
+        process.Progress += (_, text) => OnFinishProgress(finishing, text);
         process.Dropped += (_, text) =>
         {
             WarningLog.Append(text);
@@ -728,10 +739,31 @@ sealed class TrayApp : ApplicationContext, IAutoRecordHost
         }
     }
 
+    /// <summary>
+    /// A finisher said how far it has got: it is still working, so it isn't given up on, and the tray says what it is
+    /// doing. Each stage is logged once, so a recording that took long can be looked into afterwards.
+    /// </summary>
+    private void OnFinishProgress(ActiveRecording finishing, string text)
+    {
+        finishing.NoteProgress();
+        bool newStage = !_finishProgress.TryGetValue(finishing, out string? last) || Stage(last) != Stage(text);
+        _finishProgress[finishing] = text;
+        if (newStage)
+            finishing.Call?.Recorder.LogFinishing($"Finishing {Path.GetFileName(finishing.Process.FolderPath ?? "")}: {text}");
+        RefreshIcon();
+    }
+
+    /// <summary>What a finisher is doing, without how far it has got: "adding the sound to video.mp4 (12%)".</summary>
+    private static string Stage(string progress) => progress.Split(" (")[0];
+
     private void OnFinished(ActiveRecording finishing, string? error)
     {
         _finishNotes.Remove(finishing, out string? endNote);
+        _finishProgress.Remove(finishing);
         string folder = finishing.Process.FolderPath ?? "";
+        if (error != null && FinishAgain(finishing, folder, error, endNote))
+            return;
+        _finishAttempts.Remove(folder);
         if (finishing.Call is { } call)
         {
             call.Recorder.OnCallFinished(call, folder, error);
@@ -747,6 +779,28 @@ sealed class TrayApp : ApplicationContext, IAutoRecordHost
         _lastFolder = folder;
         if (!_exitAfterStop && _problems.Count == 0)
             ShowBalloon("Recording saved", Join(endNote ?? "", "Click to open " + Path.GetFileName(folder)), ToolTipIcon.Info);
+    }
+
+    /// <summary>
+    /// Finishing a folder failed or got stuck while its files are still there: it is finished again at once instead of
+    /// being left half done, with raw audio files, videos without sound and no README.md. A stuck Media Foundation
+    /// writer or a killed finisher gets through on the next run. False when there is nothing left to finish, the app
+    /// is exiting, or the tries are used up; the problem is then raised as before.
+    /// </summary>
+    private bool FinishAgain(ActiveRecording finishing, string folder, string error, string? endNote)
+    {
+        if (folder.Length == 0 || _exitAfterStop || !Directory.Exists(folder) || !RecordingJournal.Paths(folder).Any())
+            return false;
+        int done = _finishAttempts.GetValueOrDefault(folder);
+        if (done >= MaxFinishRetries)
+            return false;
+        _finishAttempts[folder] = done + 1;
+        string note = $"Finishing {Path.GetFileName(folder)} failed: {error} Finishing it again "
+            + $"(try {done + 2} of {MaxFinishRetries + 1}).";
+        WarningLog.Append(note);
+        finishing.Call?.Recorder.LogFinishing(note);
+        StartFinishing(folder, finishing.FinishAuto, finishing.Call, endNote);
+        return true;
     }
 
     /// <summary>
@@ -766,7 +820,7 @@ sealed class TrayApp : ApplicationContext, IAutoRecordHost
                     continue;
                 bool auto = RecordingJournal.ReadAll(folder.FullName).Any(e => e.Kind == JournalEntry.Recording && e.Auto == true);
                 AudioLog($"Finishing {folder.Name}, left unfinished by an earlier run.");
-                StartFinishing(folder.FullName, auto, null, TimeSpan.FromHours(2));
+                StartFinishing(folder.FullName, auto, null);
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -793,9 +847,7 @@ sealed class TrayApp : ApplicationContext, IAutoRecordHost
     {
         if (!Directory.Exists(call.Folder))
             return;
-        TimeSpan length = call.Videos.Concat(call.Shares).Append(call.Audio).OfType<ActiveRecording>()
-            .Select(r => r.Process.CapturedFor ?? TimeSpan.Zero).DefaultIfEmpty().Max();
-        StartFinishing(call.Folder, auto: true, call, length);
+        StartFinishing(call.Folder, auto: true, call);
     }
 
     void IAutoRecordHost.AddProblem(string text) => AddProblem(text);

@@ -352,7 +352,15 @@ sealed class AutoRecorder(IMeetingApp app, IAutoRecordHost host)
         {
             if (recording.Process.CapturedFor == null)
                 _failedShare = recording.Target;
-            host.AddProblem($"Your screen share was not recorded: {error}");
+            // A share that was already being recorded is recorded again by the next CheckShare, within seconds, so
+            // only those seconds are missing from the call's video: logged, not raised.
+            bool recordedAgain = recording.Process.CapturedFor != null
+                && recording.Call == _call && _call is { Ended: false } && !host.IsExiting;
+            if (recordedAgain)
+                WarningLog.Append($"{app.DisplayName} recording {recording.VideoFile} of the screen share "
+                    + $"({recording.Target.Name}) failed after {length}: {error} Recording the share again.");
+            else
+                host.AddProblem($"Your screen share was not recorded: {error}");
         }
         else if (error != null && Recover(recording, error))
         {

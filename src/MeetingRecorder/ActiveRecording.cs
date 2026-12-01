@@ -20,17 +20,21 @@ sealed class ActiveRecording(RecordingProcess process, RecordingTarget target, M
     /// compressing the audio and writing README.md. It starts in <see cref="RecordingPhase.Saving"/>.
     /// </summary>
     public bool IsFinishing { get; init; }
-    /// <summary>How long the recording being finished is, which sets how long finishing may take.</summary>
-    public TimeSpan RecordedFor { get; init; }
+    /// <summary>Whether the folder being finished was recorded automatically; kept in case it has to be finished again.</summary>
+    public bool FinishAuto { get; init; }
     public RecordingPhase Phase { get; private set; } = RecordingPhase.Starting;
     public DateTime PhaseSince { get; private set; } = DateTime.UtcNow;
+    /// <summary>When it last reported progress, or last changed phase: work that reports nothing for long is stuck.</summary>
+    public DateTime LastProgress { get; private set; } = DateTime.UtcNow;
     public bool IsCapturing => Phase is RecordingPhase.Starting or RecordingPhase.Recording;
 
     public void Enter(RecordingPhase phase)
     {
         Phase = phase;
-        PhaseSince = DateTime.UtcNow;
+        PhaseSince = LastProgress = DateTime.UtcNow;
     }
+
+    public void NoteProgress() => LastProgress = DateTime.UtcNow;
 }
 
 /// <summary>

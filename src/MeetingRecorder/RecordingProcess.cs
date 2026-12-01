@@ -47,6 +47,12 @@ sealed class RecordingProcess
     /// <summary>A line for the logs: what audio is recorded from where, device changes, files renamed.</summary>
     public event Action<RecordingProcess, string>? Log;
 
+    /// <summary>
+    /// How far finishing has got, every few seconds during its long stages. A finisher that reports nothing for
+    /// minutes is stuck, which is how the tray tells it from one that is merely slow.
+    /// </summary>
+    public event Action<RecordingProcess, string>? Progress;
+
     /// <summary>The finisher deleted a file or the whole recording on purpose, e.g. a call shorter than 30 s.</summary>
     public event Action<RecordingProcess, string>? Dropped;
 
@@ -144,6 +150,9 @@ sealed class RecordingProcess
                 break;
             case "log":
                 Log?.Invoke(this, text);
+                break;
+            case "progress":
+                Progress?.Invoke(this, text);
                 break;
             case "dropped":
                 Dropped?.Invoke(this, text);

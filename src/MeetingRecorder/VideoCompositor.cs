@@ -78,8 +78,10 @@ static unsafe class VideoCompositor
     /// Writes <paramref name="outputPath"/>, <paramref name="frameSize"/> large: the frames of each cut's input from
     /// that cut on. A cut starts with the input's latest frame up to then, so a still screen shows at once. The first
     /// cut should be at 0. <paramref name="quality"/> (0-100) is the encoder's quality, as for a recording.
+    /// <paramref name="progress"/> is told how far into the recording the writing has got, as re-encoding takes a while.
     /// </summary>
-    public static void Write(IReadOnlyList<Input> inputs, IReadOnlyList<Cut> cuts, Size frameSize, int quality, string outputPath)
+    public static void Write(IReadOnlyList<Input> inputs, IReadOnlyList<Cut> cuts, Size frameSize, int quality,
+        string outputPath, Action<TimeSpan>? progress = null)
     {
         var canvas = new Size(frameSize.Width & ~1, frameSize.Height & ~1);
         Check(MFStartup(MF_VERSION, 0));
@@ -96,6 +98,7 @@ static unsafe class VideoCompositor
                 at = Math.Max(at, written + 1);
                 WriteFrame(writer, stream, source.Frame!, at);
                 written = at;
+                progress?.Invoke(TimeSpan.FromTicks(at));
             }
 
             var ordered = cuts.OrderBy(c => c.At).ToList();

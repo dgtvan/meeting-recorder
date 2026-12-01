@@ -23,7 +23,10 @@ account), don't deploy: run `build.cmd /quiet` instead and ask the user to run `
 - "Busy" (install/uninstall/deploy refuse with exit 3) = a recording is starting, running or saving.
   A recording runs in a child process (`MeetingRecorder.exe --record ...`) that saves and exits when its stdin closes;
   then a finisher (`--finish <folder> [--auto]`) mixes the sound into the videos, compresses the audio and writes the
-  folder's README.md from the recorders' `*.journal.jsonl` files. Finishing counts as saving.
+  folder's README.md from the recorders' `*.journal.jsonl` files. Finishing counts as saving. The finisher reports
+  each stage and how far it has got (`progress` lines, every 2 s in the long stages); the tray gives up on it only
+  after 5 minutes of silence and then finishes the folder again at once (up to 2 more tries), so a stuck Media
+  Foundation writer costs minutes instead of leaving raw WAVs and no README.md behind.
 - Every mode except `--meeting-status`, `--audio-status` and `--audio-probe` needs `--data-dir <folder>` (`AppPaths`); the tray passes it on.
 - Audio files mean the same in every kind of recording (`RecordingAudio`): system = device loopback of every active
   output device (one part file each, mixed by the finisher), mic = the one in use (`AudioDevices.ChooseMicrophone`),
